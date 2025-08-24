@@ -1,0 +1,2561 @@
+proc sql;
+    create table merged_default_recovery as
+    select 
+        a.contract_id,
+        a.customer_id,
+        a.default_date,
+        a.chargeoff_amount,
+        b.recovery_date,
+        b.recovery_amount,
+        b.recovery_type
+    from default_events a
+    left join recovery_cashflows b
+    on a.contract_id = b.contract_id
+    where b.recovery_date >= a.default_date;
+quit;
+Purpose: Align all post-default recoveries with the respective default events.
+Step 2: Create Monthly Recovery Timelines (Cash Flows)
+data recovery_monthly;
+    set merged_default_recovery;
+    format recovery_month yymmn6.;
+    recovery_month = intnx('month', recovery_date, 0, 'b');
+run;
+
+proc sql;
+    create table recovery_by_month as
+    select 
+        contract_id,
+        recovery_month,
+        sum(recovery_amount) as total_recovered
+    from recovery_monthly
+    group by contract_id, recovery_month;
+quit;
+proc sql;
+    create table exposure_curve as
+    select 
+        a.contract_id,
+        a.default_date,
+        b.month as exposure_month,
+        b.amount_drawn,
+        b.total_limit,
+        calculated amount_drawn / total_limit as ead_utilized_ratio
+    from default_events a
+    left join exposure_utilization b
+    on a.contract_id = b.contract_id
+    where intnx('month', b.month, 0, 'b') <= a.default_date;
+quit;
+ Step 1: DATA Step to Roll-up Recovery Cashflows by Event
+data recovery_clean;
+    set merged_default_recovery;
+    
+    /* Standardize recovery amounts */
+    if recovery_type in ('cash', 'collateral', 'guarantee') then adj_recovery = recovery_amount;
+    else if recovery_type = 'legal_expense' then adj_recovery = -1 * recovery_amount;
+    else adj_recovery = 0;
+
+    format recovery_month yymmn6.;
+    recovery_month = intnx('month', recovery_date, 0, 'b');
+run;
+proc summary data=recovery_clean nway;
+    class contract_id recovery_month;
+    var adj_recovery;
+    output out=recovery_rolled_up
+        sum(adj_recovery) = net_recovery;
+run;
+data recovery_buckets;
+    set recovery_clean;
+    months_since_default = intck('month', default_date, recovery_date);
+
+    /* Time buckets for LGD modeling */
+    if 0 <= months_since_default <= 3 then bucket = '0-3 Months';
+    else if 4 <= months_since_default <= 6 then bucket = '4-6 Months';
+    else if 7 <= months_since_default <= 12 then bucket = '7-12 Months';
+    else bucket = '12+ Months';
+run;
+
+proc summary data=recovery_buckets nway;
+    class contract_id bucket;
+    var adj_recovery;
+    output out=recovery_by_bucket sum=total_recovered;
+run;
+SAS Code
+
+data credit.reduced_stage1;
+    set credit.lgd_ead_raw;
+    drop 
+        dpd_ever_90_flag
+        dpd_90plus_cnt
+        partial_recovery_flag
+        full_recovery_flag
+        zero_recovery_flag
+        secured_flag
+        lgd_model_ready_flag
+        interest_component_ratio
+        default_in_observation_window
+        is_defaulter
+        recovery_flag
+        late_dpd_flag
+        loan_age_months
+        is_multiple_defaults
+        emi_burden_flag
+        high_risk_profile_flag
+        zero_utilization_flag
+        full_utilization_flag
+        loss_flag
+        secured_and_recovered_flag
+        no_collateral_no_recovery_flag
+        high_emi_score
+        secured_or_recovered_flag
+        emi_affordability_flag
+        disbursement_year
+        default_and_loss_flag
+        secured_with_loss_flag
+        zero_exposure_flag
+        dpd_no_peak_flag
+        high_loss_low_recovery_flag
+        overdrawn_flag
+        underutilization_flag
+        overutilization_gap
+        total_limit_missing_flag
+        limit_ratio_vs_score
+        full_drawn_and_overdue_flag
+        high_risk_loan_flag
+        interest_income_ratio
+        high_emi_and_interest_flag
+        employment_emi_risk
+        secure_home_high_loan_flag
+        high_interest_tenure_flag
+        emi_vs_limit_ratio
+        emi_vs_drawn_ratio
+        emi_vs_ead_ratio;
+run;
+data credit.reduced_stage2;
+    set credit.reduced_stage1;
+
+    /* Drop only valid variables found in the dataset */
+    drop 
+        customer_id               /* Unique ID – not predictive */
+        disbursed_month           /* Seasonality – replace with tenure */
+        term_score                /* Derived from loan_term */
+        loan_amount_score         /* Derived from loan_amount */
+        loan_interest_term_combo;/* Engineered combo; hard to interpret */
+run;
+/* Stage 3 – Drop variables with high correlation */
+data credit.reduced_stage3;
+    set credit.reduced_stage2;
+
+    drop 
+        dpd_mean                        /* Duplicate of dpd_avg */
+        total_past_due                  /* Covered by dpd_avg and dpd_m1-m12 */
+        utilization_to_limit_ratio      /* Same as drawn_vs_limit_ratio */
+        exposure_percent_drawn          /* Same as drawn_vs_exposure_ratio */
+        exposure_to_income_ratio;       /* Same as emi_to_income_ratio */
+run;
+proc means data=credit.reduced_stage3 noprint nmiss n mean std min max;
+    var _numeric_;
+    output out=credit.variance_check(drop=_type_ _freq_);
+run;
+/* Step 1: Calculate N and NMISS, drop _TYPE_ and _FREQ_ */
+proc means data=credit.reduced_stage4 n nmiss noprint;
+    output out=missing_summary(drop=_type_ _freq_);
+run;
+
+/* Step 2: Keep only numeric variables and calculate missing % */
+data credit.missing_final;
+    set missing_summary;
+    array nums {*} _numeric_;
+    do i = 1 to dim(nums)/2;   /* Half for NMISS, half for N */
+        varname = vname(nums[i]);
+        nmiss = nums[i];
+        n = nums[i + dim(nums)/2];
+        if n > 0 then missing_pct = (nmiss / n) * 100;
+        output;
+    end;
+    keep varname nmiss n missing_pct;
+run;
+
+/* Step 3: Create macro variable with vars < 30% missing */
+proc sql noprint;
+    select varname into :keep_vars separated by ' '
+    from credit.missing_final
+    where missing_pct < 30;
+quit;
+
+/* Step 4: Create reduced_stage5 dataset */
+data credit.reduced_stage5;
+    set credit.reduced_stage4(keep=&keep_vars);
+run;
+
+data credit.reduced_stage4;
+    set credit.reduced_stage3;
+run;
+proc contents data=credit.reduced_stage5 out=_vars(keep=name type) noprint;
+run;
+
+proc sql noprint;
+    select name into :num_vars separated by ' '
+    from _vars
+    where type=1 
+      and upcase(name) not in ('LGD_OBSERVED','EAD_UTILIZED_RATIO');
+quit;
+%macro topN_vars(target=, outlist=, outdata=, N=25);
+    proc corr data=credit.reduced_stage5 noprint outp=_corr;
+        var &num_vars &target;
+    run;
+
+    data _scores;
+        set _corr;
+        where _type_='CORR' and upcase(_name_) ne %upcase("&target");
+        length var $32;
+        var = _name_;
+        abs_r = abs(&target);
+        keep var abs_r;
+    run;
+
+    proc sort data=_scores out=_topN; by descending abs_r; run;
+    data _topN; set _topN(obs=&N); run;
+
+    proc sql noprint;
+        select var into :&outlist separated by ' '
+        from _topN;
+    quit;
+
+    data &outdata;
+        set credit.reduced_stage5(keep=&target &&&outlist);
+    run;
+
+    %put NOTE: &target top-&N vars = &&&outlist;
+%mend;
+/* 1. Add dummy IDs if missing */
+data credit.reduced_stage5;
+    set credit.reduced_stage5;
+    if missing(customer_id) then customer_id = cats("CUST", put(_n_, z3.));
+    if missing(application_id) then application_id = cats("APP", put(_n_, z3.));
+run;
+
+/* 2. Define variable lists */
+%let lgd_vars = lgd_observed amount_drawn avg_dpd_first_6_months dpd_consistency_flag 
+    dpd_ever_30_flag dpd_ever_60_flag dpd_growth_rate dpd_m1 dpd_m2 dpd_m3 dpd_m4 
+    dpd_m5 dpd_m6 dpd_m7 dpd_m8 dpd_m9 dpd_m10 dpd_m11 dpd_m12 dpd_max dpd_recent_flag 
+    dpd_slope dpd_std dpd_weighted_score dpd_zero_months early_dpd_flag 
+    emi_to_income_ratio exposure_at_default high_tenure_flag high_utilization_flag 
+    interest_rate loan_amount loan_disbursed_in_festive_period 
+    loan_disbursed_in_first_half loan_term loss_to_limit_ratio 
+    over_collateralization_ratio recovery_amount recovery_started_within_90days 
+    sector_risk_flag secured_type_flag unutilized_limit_ratio;
+
+%let ead_vars = exposure_at_default amount_drawn avg_dpd_first_6_months dpd_consistency_flag 
+    dpd_ever_30_flag dpd_ever_60_flag dpd_growth_rate dpd_m1 dpd_m2 dpd_m3 dpd_m4 
+    dpd_m5 dpd_m6 dpd_m7 dpd_m8 dpd_m9 dpd_m10 dpd_m11 dpd_m12 dpd_max dpd_recent_flag 
+    dpd_slope dpd_std dpd_weighted_score dpd_zero_months early_dpd_flag 
+    emi_to_income_ratio high_tenure_flag high_utilization_flag 
+    interest_rate loan_amount loan_disbursed_in_festive_period 
+    loan_disbursed_in_first_half loan_term loss_to_limit_ratio 
+    over_collateralization_ratio sector_risk_flag secured_type_flag 
+    unutilized_limit_ratio;
+
+/* 3. Remove duplicates so each table keeps unique variables */
+proc sql noprint;
+    create table _lgd_unique as
+    select distinct name
+    from dictionary.columns
+    where libname='CREDIT' and memname='REDUCED_STAGE5' 
+          and upcase(name) in (%upcase("%sysfunc(tranwrd(&lgd_vars,%str( ),%str(' , ')))"));
+    
+    create table _ead_unique as
+    select distinct name
+    from dictionary.columns
+    where libname='CREDIT' and memname='REDUCED_STAGE5' 
+          and upcase(name) in (%upcase("%sysfunc(tranwrd(&ead_vars,%str( ),%str(' , ')))"));
+quit;
+
+/* 4. Build final LGD table */
+data credit.stage6_lgd;
+    set credit.reduced_stage5;
+    keep customer_id application_id &lgd_vars;
+run;
+
+/* 5. Build final EAD table */
+data credit.stage6_ead;
+    set credit.reduced_stage5;
+    keep customer_id application_id &ead_vars;
+run;
+/* One macro to build either LGD or EAD from its Stage-6 table */
+%macro stage7_one(ds_in, ds_out);
+  %local lib mem has_cid has_aid;
+  %let lib=%upcase(%scan(&ds_in,1,.));
+  %let mem=%upcase(%scan(&ds_in,2,.));
+
+  /* Do the input tables already have customer_id / app_id? (any type) */
+  proc sql noprint;
+    select sum(upcase(name)='CUSTOMER_ID') into :has_cid
+    from dictionary.columns where libname="&lib" and memname="&mem";
+    select sum(upcase(name)='APP_ID') into :has_aid
+    from dictionary.columns where libname="&lib" and memname="&mem";
+  quit;
+
+  data &ds_out;
+    /* Bring ALL columns forward; if IDs exist, rename them out of the way to avoid type clashes */
+    %if &has_cid and &has_aid %then %do;
+      set &ds_in(rename=(customer_id=_cid_in app_id=_aid_in));
+    %end;
+    %else %if &has_cid %then %do;
+      set &ds_in(rename=(customer_id=_cid_in));
+    %end;
+    %else %if &has_aid %then %do;
+      set &ds_in(rename=(app_id=_aid_in));
+    %end;
+    %else %do;
+      set &ds_in;
+    %end;
+
+    /* --- Surrogate IDs: cust001 / app001, cust002 / app002, ... --- */
+    length customer_id app_id $12 _seq $8;
+    _seq = put(_n_, z3.);                 /* 001, 002, ... 999, 1000, ... */
+    customer_id = cats('cust', _seq);
+    app_id      = cats('app',  _seq);
+
+    /* --- Shared LGD/EAD variables (guarded) --- */
+    length
+      ead_amount loan_amt amt_drawn recovery_amt net_loss recovery_rate
+      ead_utilized_ratio unutilized_limit_ratio loss_to_limit_ratio
+      collateral_val collateral_to_ead_ratio
+      partial_recovery_flag full_recovery_flag zero_recovery_flag
+      model_ready_flag 8
+    ;
+
+    /* If an alias doesn’t exist in Stage-6, SAS will NOTE it as uninitialized (fine),
+       and COALESCE will skip it. */
+    ead_amount     = max(0, coalesce(exposure_at_default, ead, 0));
+    amt_drawn      = max(0, coalesce(amount_drawn, drawdown_amt, 0));
+    loan_amt       = max(0, coalesce(loan_amount, total_limit, credit_limit, 0));
+    recovery_amt   = max(0, coalesce(recovery_amount, 0));
+    collateral_val = max(0, coalesce(collateral_value, 0));
+
+    if loan_amt>0 then unutilized_limit_ratio = min(max((loan_amt - amt_drawn)/loan_amt, 0), 1);
+    else unutilized_limit_ratio = .;
+
+    if ead_amount>0 then ead_utilized_ratio = min(max(amt_drawn/ead_amount, 0), 10);
+    else if loan_amt>0 then ead_utilized_ratio = min(max(amt_drawn/loan_amt, 0), 10);
+    else ead_utilized_ratio = .;
+
+    net_loss = max(ead_amount - recovery_amt, 0);
+
+    if ead_amount>0 then recovery_rate = min(max(recovery_amt/ead_amount, 0), 1);
+    else recovery_rate = .;
+
+    if loan_amt>0 then loss_to_limit_ratio = min(max(net_loss/loan_amt, 0), 1);
+    else loss_to_limit_ratio = .;
+
+    if ead_amount>0 then collateral_to_ead_ratio = min(max(collateral_val/ead_amount, 0), 10);
+    else collateral_to_ead_ratio = .;
+
+    partial_recovery_flag = (0 < recovery_rate and recovery_rate < 1);
+    full_recovery_flag    = (recovery_rate = 1);
+    zero_recovery_flag    = (recovery_rate = 0);
+
+    model_ready_flag = (nmiss(ead_amount, loan_amt)=0 and not missing(customer_id) and not missing(app_id));
+
+    format recovery_rate unutilized_limit_ratio loss_to_limit_ratio collateral_to_ead_ratio 8.4;
+
+    label
+      customer_id              = "Customer ID (Surrogate, cust001..)"
+      app_id                   = "Application ID (Surrogate, app001..)"
+      ead_amount               = "Exposure at Default (Unified)"
+      amt_drawn                = "Amount Drawn (Unified)"
+      loan_amt                 = "Sanctioned/Limit Amount (Unified)"
+      recovery_amt             = "Total Recovery Amount (Unified)"
+      net_loss                 = "Net Loss = EAD - Recoveries (Unified)"
+      recovery_rate            = "Recovery Rate (Unified, 0..1)"
+      ead_utilized_ratio       = "Utilization vs EAD/Limit (Unified)"
+      unutilized_limit_ratio   = "Unutilized Limit Ratio (0..1, Unified)"
+      loss_to_limit_ratio      = "Loss to Limit Ratio (0..1, Unified)"
+      collateral_val           = "Collateral Value (Unified)"
+      collateral_to_ead_ratio  = "Collateral-to-EAD Ratio (Unified)"
+      partial_recovery_flag    = "Partial Recovery Flag"
+      full_recovery_flag       = "Full Recovery Flag"
+      zero_recovery_flag       = "Zero Recovery Flag"
+      model_ready_flag         = "Record Ready for Modeling"
+    ;
+  run;
+%mend;
+
+/* Build both Stage-7 tables — ALL Stage-6 vars are retained */
+%stage7_one(credit.stage6_lgd, credit.stage7_lgd);
+%stage7_one(credit.stage6_ead, credit.stage7_ead);
+
+/* Sanity summary */
+proc sql;
+  select 'LGD' as ds length=3
+       , count(*) as n_obs
+       , sum(missing(customer_id)) as miss_cust
+       , sum(missing(app_id))      as miss_app
+  from credit.stage7_lgd
+  union all
+  select 'EAD' as ds length=3
+       , count(*) as n_obs
+       , sum(missing(customer_id)) as miss_cust
+       , sum(missing(app_id))      as miss_app
+  from credit.stage7_ead;
+quit;
+/* ========== Stage 8: Variable curation only (no modeling) ==========
+   Inputs:  CREDIT.STAGE7_LGD, CREDIT.STAGE7_EAD
+   Outputs:
+     CREDIT.STAGE8_LGD_BASE        (Stage 7 + LGD target)
+     CREDIT.STAGE8_EAD_BASE        (Stage 7 + CCF target)
+     CREDIT.STAGE8_LGD_VARS        (curated predictors + target)
+     CREDIT.STAGE8_EAD_VARS        (curated predictors + target)
+     CREDIT.STAGE8_LGD_VARS_EXCLUDED / _INCLUDED (metadata)
+     CREDIT.STAGE8_EAD_VARS_EXCLUDED / _INCLUDED (metadata)
+====================================================================*/
+
+/* ---------- A) Targets only (no modeling) ---------- */
+
+/* LGD target: loss severity bounded [0,1] */
+data credit.stage8_lgd_base;
+  set credit.stage7_lgd;
+  if ead_amount>0 then lgd_target = min(max(net_loss/ead_amount, 0), 1);
+  else lgd_target = .;
+run;
+
+/* EAD (CCF) target: clamp to [0,1.5] for sanity (no modeling yet) */
+data credit.stage8_ead_base;
+  set credit.stage7_ead;
+  length ccf_target 8;
+  if loan_amt>amt_drawn and (loan_amt-amt_drawn)>0 then
+    ccf_target = (ead_amount - amt_drawn) / (loan_amt - amt_drawn);
+  else if loan_amt>0 then
+    ccf_target = ead_amount / loan_amt;
+  else ccf_target = .;
+  if not missing(ccf_target) then ccf_target = min(max(ccf_target, 0), 1.5);
+run;
+
+/* ---------- B) Exclusion rules (IDs + leakage) ---------- */
+/* Keep targets in the dataset; we just exclude leakers from the predictor set */
+
+%let _lgd_exclude =
+  customer_id app_id
+  /* post-default info (leakage) */
+  net_loss recovery_amt recovery_rate
+  partial_recovery_flag full_recovery_flag zero_recovery_flag
+  loss_to_limit_ratio
+  /* housekeeping */
+  model_ready_flag
+;
+
+%let _ead_exclude =
+  customer_id app_id
+  /* post-default info (leakage) */
+  net_loss recovery_amt recovery_rate
+  partial_recovery_flag full_recovery_flag zero_recovery_flag
+  loss_to_limit_ratio
+  /* avoid tautology against CCF/EAD target */
+  ead_amount
+  /* housekeeping */
+  model_ready_flag
+;
+
+/* ---------- C) Curate helper (drops only exclusions that actually exist) ---------- */
+%macro _curate(ds_in, ds_out, exclude_list, target_keep);
+  %local lib mem outlib outmem excl_quoted drop_list;
+  %let lib   = %upcase(%scan(&ds_in ,1,.));
+  %let mem   = %upcase(%scan(&ds_in ,2,.));
+  %let outlib= %upcase(%scan(&ds_out,1,.));
+  %let outmem= %upcase(%scan(&ds_out,2,.));
+
+  /* quote a space-separated list -> "A","B","C" */
+  %macro _quote_list(list);
+    %local i word out;
+    %let i=1;
+    %do %while(%length(%scan(&list,&i,%str( ))));
+      %let word=%upcase(%scan(&list,&i,%str( )));
+      %if &i=1 %then %let out="&word";
+      %else %let out=&out,"&word";
+      %let i=%eval(&i+1);
+    %end;
+    &out
+  %mend;
+  %let excl_quoted=%_quote_list(&exclude_list);
+
+  /* Find intersection between exclusions and actual columns */
+  proc sql noprint;
+    select name into :drop_list separated by ' '
+    from dictionary.columns
+    where libname="&lib" and memname="&mem"
+      and upcase(name) in (&excl_quoted);
+  quit;
+
+  /* Build curated table: keep everything except found exclusions */
+  %if %superq(drop_list) ne %then %do;
+    data &ds_out; set &ds_in(drop=&drop_list); run;
+  %end;
+  %else %do;
+    data &ds_out; set &ds_in; run;
+  %end;
+
+  /* Metadata tables in SAME library as ds_out */
+  proc sql;
+    create table &outlib..%sysfunc(lowcase(&outmem))_excluded as
+      select upcase(name) as name
+      from dictionary.columns
+      where libname="&lib" and memname="&mem"
+        and upcase(name) in (&excl_quoted)
+      order by name;
+
+    create table &outlib..%sysfunc(lowcase(&outmem))_included as
+      select upcase(name) as name
+      from dictionary.columns
+      where libname="&outlib" and memname="&outmem"
+      order by name;
+  quit;
+%mend;
+
+/* ---------- D) Apply curation (targets are kept in the data) ---------- */
+%_curate(credit.stage8_lgd_base, credit.stage8_lgd_vars, &_lgd_exclude, lgd_target);
+%_curate(credit.stage8_ead_base, credit.stage8_ead_vars, &_ead_exclude, ccf_target);
+
+/* ---------- E) Quick sanity summaries ---------- */
+proc sql;
+  select 'LGD' as ds length=3
+       , count(*) as n_obs
+       , (select count(*) from dictionary.columns
+          where libname='CREDIT' and memname='STAGE8_LGD_VARS') as n_vars
+  from credit.stage8_lgd_vars
+  union all
+  select 'EAD' as ds length=3
+       , count(*) as n_obs
+       , (select count(*) from dictionary.columns
+          where libname='CREDIT' and memname='STAGE8_EAD_VARS') as n_vars
+  from credit.stage8_ead_vars;
+quit;
+
+/* Lists of excluded/included variables for governance appendices */
+proc print data=credit.stage8_lgd_vars_excluded noobs; run;
+proc print data=credit.stage8_ead_vars_excluded noobs; run;
+/* (Optional) proc print data=credit.stage8_lgd_vars_included; run;
+             proc print data=credit.stage8_ead_vars_included; run; */
+/* Target construction */
+data ccf_target;
+  set panel(where=(default_flag=1));
+  undrawn = max(limit_obs - balance_obs, 1e-6);
+  ccf = (ead_ad - balance_obs) / undrawn;
+  if ccf<0 then ccf=0; if ccf>1 then ccf=1;
+run;
+
+/* Beta regression with logit link */
+proc glimmix data=ccf_target;
+  where 0<ccf<1;
+  class product seg;
+  model ccf = utilization mob limit_change_rate bureau_score seg product
+              income_ln delinquency_12m season_qtr
+              / dist=beta link=logit solution;
+  output out=ccf_pred pred(ilink)=p_ccf;
+run;
+
+/* Convert to EAD prediction */
+data ead_pred_rev;
+  set ccf_pred;
+  ead_hat = balance_obs + p_ccf * undrawn; 
+run;
+3.2 Revolving — Two-part model (drawdown flag + size)
+Useful when zeros are common at default.
+/* Part 1: will the customer draw further? */
+proc logistic data=ccf_target outmodel=mdl_draw;
+  class product seg;
+  model draw_flag(event='1') = utilization mob limit_change_rate bureau_score seg product;
+  score data=ccf_target out=draw_scored p=ps_draw;
+run;
+
+/* Part 2: size given draw (Beta on (0,1]) */
+proc glimmix data=draw_scored;
+  where draw_flag=1 and 0<ccf<=1;
+  class product seg;
+  model ccf = utilization mob limit_change_rate bureau_score seg product / dist=beta link=logit;
+  output out=size_scored pred(ilink)=ps_size;
+run;
+
+data ead_pred_two_part;
+  merge draw_scored size_scored;
+  by _all_;
+  p_ccf = ps_draw * coalesce(ps_size,0);
+  ead_hat = balance_obs + p_ccf * undrawn;
+run;
+3.3 Amortizing — Tweedie/Log-linear on EAD_AD
+proc genmod data=amort_target;
+  class product seg;
+  model ead_ad = mob sched_balance ltv rate product seg prepay_speed
+                 income_ln collateral_flag delinquency_12m
+                 / dist=tweedie link=log;
+  output out=ead_pred_amort pred=ead_hat;
+run;
+4. Out-of-time (OOT) validation
+Split by calendar time (e.g., last 12 months as OOT).
+/* Error metrics */
+proc sql;
+  create table metrics as
+  select 'DEV' as sample, mean(abs(ead_hat-ead_ad)) as mae,
+         sqrt(mean((ead_hat-ead_ad)**2)) as rmse
+  from ead_pred_dev
+  union all
+  select 'OOT', mean(abs(ead_hat-ead_ad)), sqrt(mean((ead_hat-ead_ad)**2))
+  from ead_pred_oot;
+quit;
+
+/* Calibration by decile */
+proc rank data=ead_pred_oot groups=10 out=oot_dec;
+  var ead_hat; ranks decile;
+run;
+proc means data=oot_dec nway;
+  class decile;
+  var ead_hat ead_ad;
+  output out=calib mean=pred actual;
+run;
+/* ——— Patch: standardize DPD feature names so PROC REG never breaks ——— */
+
+/* Step 1 — Prepare dataset for LGD modelling */
+data work.lgd_model_in;
+    set credit.stage8_lgd_base_repaired;
+
+    /* Drop any constant columns that add no predictive power */
+    drop limit_imputed_flag collateral_imputed_flag model_ready_flag_u;
+
+    /* Ensure LGD is within (0,1) range — required for beta regression */
+    if lgd <= 0 then lgd = 1e-6;
+    if lgd >= 1 then lgd = 1 - 1e-6;
+
+    /* Clamp utilization ratio to valid range [0,1] */
+    if util_ratio < 0 then util_ratio = 0;
+    if util_ratio > 1 then util_ratio = 1;
+
+    /* Optional: Remove extreme interest rates or EMI ratios if unrealistic */
+    if emi_to_income_ratio > 5 then emi_to_income_ratio = 5;
+run;
+
+
+/* ——— Patch: standardize DPD names + SV/logit, using nobs= (no macros) ——— */
+data work.lgd_sv;
+  /* nobs=_Nobs makes total row count available as a DATA-step variable */
+  set work.lgd_model_in nobs=_Nobs;
+
+  /* Smithson–Verkuilen tweak keeps LGD strictly in (0,1) */
+  if _Nobs>1 then lgd_sv = (lgd * (_Nobs - 1) + 0.5) / _Nobs;
+  else lgd_sv = lgd; /* trivial fallback if only 1 row */
+
+  /* Logit transform maps (0,1) → ℝ for linear regression */
+  logit_lgd = log(lgd_sv / (1 - lgd_sv));
+
+  /* Create stable DPD aliases so name changes upstream don’t break the model */
+  dpd_avg6 = coalesce(avg_dpd_first_6_months, dpd_avg6);
+  dpd_vol  = coalesce(dpd_std,                 dpd_vol);
+  dpd_wt2  = coalesce(dpd_weighted_score,      dpd_wt);  /* avoid name clash */
+run;
+
+/* ——— Refit OLS on the standardized feature set ——— */
+ods select none;
+ods output ParameterEstimates=work.ols_params;
+proc reg data=work.lgd_sv outest=work.ols_coef;
+  model logit_lgd =
+        util_ratio
+        dpd_max dpd_avg6 dpd_vol dpd_wt2
+        dpd_ever_30_flag dpd_ever_60_flag
+        recovery_rate
+        interest_rate loan_term emi_to_income_ratio
+        high_utilization_flag high_tenure_flag
+  / vif;
+  output out=work.ols_scored p=logit_hat;
+quit;
+ods select all;
+
+/* ——— Invert back to LGD ——— */
+/* Use nobs again here so we don’t depend on any macro state */
+data credit.stage9_lgd_pred_ols;
+  set work.ols_scored nobs=_Nobs;
+  lgd_hat_sv = 1/(1+exp(-logit_hat));                 /* inverse logit   */
+  if _Nobs>1 then lgd_hat = max(0, min(1, (lgd_hat_sv*_Nobs - 0.5)/(_Nobs-1)));
+  else lgd_hat = lgd_hat_sv;                           /* trivial fallback */
+run;
+
+/* (Optional) paste-ready exhibits */
+proc print data=work.ols_params noobs;
+  var Variable Estimate StdErr tValue Probt VarianceInflation;
+run;
+
+proc rank data=credit.stage9_lgd_pred_ols out=work.dec_ols groups=10;
+  var lgd_hat; ranks decile;
+run;
+proc means data=work.dec_ols n mean p50;
+  class decile; var lgd lgd_hat;
+run;
+/*============================================================*
+ | LGD Hurdle Model (near-total-loss vs severity if not-NTL)  |
+ | Input : CREDIT.STAGE8_LGD_BASE_REPAIRED                    |
+ | Output: CREDIT.STAGE9_LGD_PRED_HURDLE + exhibits           |
+ *============================================================*/
+
+
+SAS Code
+
+/* ============================================================================
+   LGD MODELLING — 70/30 SPLIT (Customer-level, stratified) + Train/Validate
+   This script is kept minimal and robust for SAS Viya/9.4. Every step explains
+   exactly what it does for inclusion in a book chapter.
+   ========================================================================== */
+
+/* --- Safety reset in case a previous error put SAS in SYNTAXCHECK and OBS=0 --- */
+options obs=max nosyntaxcheck;
+
+/* ============================== CONFIG ===================================== */
+/* 70/30 development/validation split; near-total-loss threshold; small epsilon */
+%let DEV_PCT    = 0.70;
+%let NTL_CUTOFF = 0.99;
+%let EPS        = 1e-6;
+
+/* Input dataset for splitting and modelling */
+%let IN_DS = credit.stage8_lgd_base_repaired;
+
+/* =================== 1) ROW PREP: FLAGS + CUSTOMER KEY ===================== */
+/* Goal:
+   - Build an LGD proxy *for stratification only* (do NOT rely on a missing LGD).
+   - Create delinquency/security indicators for strata.
+   - Build a stable customer key so all of a customer's rows stay together.
+   - Build a deterministic MD5-based order key for reproducible splits.        */
+data work._rowprep;
+  set &IN_DS.;
+
+  /* Robust LGD proxy for stratification: use observed/fixed/target first.
+     If all missing but we have EAD and recoveries, back-calc LGD = (EAD - rec)/EAD. */
+  length lgd_s 8;
+  lgd_s = coalesce(lgd_observed_fixed, lgd_observed, lgd_target);
+  if missing(lgd_s) and not missing(exposure_at_default_fixed) and exposure_at_default_fixed>0 then
+    lgd_s = max(0, min(1,
+              (exposure_at_default_fixed - max(recovery_amount_fixed,0))
+              / exposure_at_default_fixed));
+  /* Guard against exact 0 and 1 for later logits */
+  if lgd_s = 0 then lgd_s = &EPS.;
+  else if lgd_s = 1 then lgd_s = 1 - &EPS.;
+
+  /* Core delinquency/security flags for strata */
+  ever60_u = (coalesce(dpd_ever_60_flag, dpd_ever_60_flag_fixed)=1);
+  sec_u    = coalesce(secured_type_flag, 0);
+
+  /* Outcome band precedence for stratification: Zero > Full > Near-Total > Mixed */
+  length band $1;
+  if coalesce(zero_recovery_flag,0)=1 then band='Z';
+  else if coalesce(full_recovery_flag,0)=1 then band='F';
+  else if lgd_s >= &NTL_CUTOFF.         then band='N';
+  else band='M';
+
+  /* Numeric order for the bands (max() across rows selects the “worst”) */
+  length band_ord 8;
+  if band='Z' then band_ord=3; else
+  if band='F' then band_ord=2; else
+  if band='N' then band_ord=1; else band_ord=0;
+
+  /* Customer grouping key so all of a customer's rows move together */
+  length cust_key $64;
+  if not missing(customer_id) then cust_key = strip(customer_id);
+  else if not missing(app_id) then cust_key = cats('APP:', strip(app_id));
+  else                          cust_key = cats('APPID:', put(application_id, z12.));
+
+  /* Deterministic order key: use hex form of MD5 for portability, sort by first 16 chars */
+  length md5hex $32 order_key $16;
+  md5hex   = put(md5(cust_key), $hex32.);
+  order_key= substr(md5hex,1,16);
+run;
+
+/* ================= 2) CUSTOMER-LEVEL COLLAPSE FOR STRATA ==================== */
+/* Goal:
+   - One row per customer with their “worst” band and flags.
+   - Build final STRATUM = band || '_' || ever60 || '_' || secured.           */
+proc sql;
+  create table work._cust as
+  select cust_key,
+         order_key,
+         max(band_ord)            as band_ord,
+         max(ever60_u)            as ever60_u,
+         max(sec_u)               as sec_u
+  from work._rowprep
+  group by cust_key, order_key;
+
+  /* Map band_ord back to band letter and form the stratum */
+  create table work._cust2 as
+  select *,
+         case band_ord
+           when 3 then 'Z'
+           when 2 then 'F'
+           when 1 then 'N'
+           else      'M'
+         end as band length=1,
+         cats(calculated band,'_',ever60_u,'_',sec_u) as stratum length=8
+  from work._cust;
+quit;
+
+/* ===================== 3) ASSIGN 70/30 BY STRATUM ========================== */
+/* Goal:
+   - Count customers per stratum.
+   - Within each stratum, sort deterministically by order_key.
+   - First 70% -> DEV; remaining -> VAL.                                      */
+proc sql;
+  create table work._strata_n as
+  select stratum, count(*) as n_cust
+  from work._cust2
+  group by stratum;
+quit;
+
+data work._strata_n;
+  set work._strata_n;
+  n_dev = floor(n_cust * &DEV_PCT.);
+  n_val = n_cust - n_dev;
+run;
+
+proc sort data=work._cust2 out=work._cust_sorted;
+  by stratum order_key;
+run;
+
+data work._cust_split;
+  merge work._cust_sorted(in=a) work._strata_n(in=b);
+  by stratum;
+  retain _ord 0;
+  if first.stratum then _ord=0;
+  if a then do;
+    _ord+1;
+    length split_role $3;
+    if _ord <= n_dev then split_role='DEV';
+    else split_role='VAL';
+  end;
+  keep cust_key split_role stratum;
+run;
+
+/* ============== 4) MERGE SPLIT BACK TO ROW-LEVEL MASTER ===================== */
+/* Goal: attach split_role & stratum to every original row for modelling.      */
+proc sql;
+  create table credit.stage8_lgd_split_master as
+  select a.*, b.split_role, b.stratum
+  from work._rowprep as a
+  left join work._cust_split as b
+    on a.cust_key = b.cust_key;
+quit;
+
+/* Quick QA of split counts and balance */
+title "70/30 Split — Row Counts";
+proc freq data=credit.stage8_lgd_split_master;
+  tables split_role / nocum;
+run;
+
+title "Strata Balance (Rows) by Split";
+proc freq data=credit.stage8_lgd_split_master;
+  tables stratum*split_role / norow nocol nopercent;
+run;
+title;
+
+/* =================== 5) MODELLING VIEW (DEV + VAL) ========================= */
+/* Goal:
+   - Build guarded LGD target (0<lgd<1).
+   - Create near_total_loss flag.
+   - Select predictors.
+   - Keep split_role for dev vs val.                                           */
+data work.lgd_model_in;
+  set credit.stage8_lgd_split_master;
+  _rid = _n_;
+
+  /* Build LGD target cleanly (do NOT depend on non-existent lgd column) */
+  length lgd 8;
+  lgd = coalesce(lgd_observed_fixed, lgd_observed, lgd_target);
+  if missing(lgd) and not missing(exposure_at_default_fixed) and exposure_at_default_fixed>0 then
+    lgd = max(0, min(1,
+            (exposure_at_default_fixed - max(recovery_amount_fixed,0))
+            / exposure_at_default_fixed));
+  if lgd = 0 then lgd = &EPS.;
+  else if lgd = 1 then lgd = 1 - &EPS.;
+
+  /* Hurdle flag: near-total-loss */
+  near_total_loss = (lgd >= &NTL_CUTOFF.);
+
+  /* Predictors (lean, widely available) */
+  util_ratio = util_ratio;
+  dpd_max_u  = coalesce(dpd_max, dpd_max_fixed);
+  ever60_u   = (coalesce(dpd_ever_60_flag, dpd_ever_60_flag_fixed)=1);
+  rcv_rate   = recovery_rate_fixed;
+  rate       = interest_rate;
+  term_m     = loan_term;
+  emi_inc    = emi_to_income_ratio;
+  high_util  = (high_utilization_flag=1);
+  high_tenure= (high_tenure_flag=1);
+run;
+
+/* ============= 6) TRAIN HURDLE PART A (DEV) + SCORE DEV & VAL =============== */
+/* Goal:
+   - Firth logistic on DEV for p(Near-Total-Loss).
+   - Score both DEV and VAL to produce p_ntl.                                  */
+ods select none;
+proc logistic data=work.lgd_model_in(where=(split_role='DEV'))
+              outmodel=work.ntl_model;
+  model near_total_loss(event='1') =
+        util_ratio dpd_max_u ever60_u rcv_rate rate term_m emi_inc high_util high_tenure
+        / firth;
+run;
+
+proc logistic inmodel=work.ntl_model;
+  score data=work.lgd_model_in
+        out=work.ntl_scored(keep=_rid p_1 rename=(p_1=p_ntl));
+run;
+ods select all;
+
+/* ======= 7) TRAIN SEVERITY PART B (DEV) + SCORE DEV & VAL =================== */
+/* Goal:
+   - OLS on logit(LGD) for rows with lgd < cutoff (DEV only).
+   - Score all rows to get severity estimate sev_hat.                           */
+data work.sev_in;
+  set work.lgd_model_in;
+  if lgd < &NTL_CUTOFF.;
+  logit_lgd = log(lgd/(1-lgd));
+run;
+
+ods select none;
+proc reg data=work.sev_in(where=(split_role='DEV')) outest=work.sev_coef noprint;
+  model logit_lgd = util_ratio dpd_max_u ever60_u rcv_rate rate term_m emi_inc high_util high_tenure;
+quit;
+
+proc score data=work.lgd_model_in score=work.sev_coef type=parms out=work.sev_scored;
+  var util_ratio dpd_max_u ever60_u rcv_rate rate term_m emi_inc high_util high_tenure;
+run;
+ods select all;
+
+data work.sev_pred;
+  set work.sev_scored;
+  /* MODEL1 is Intercept + sum(beta*x) from PROC SCORE */
+  logit_hat = model1;
+  sev_hat   = 1/(1+exp(-logit_hat));
+  keep _rid sev_hat;
+run;
+
+/* ============= 8) COMPOSE FINAL LGD PREDICTIONS (DEV CALIBRATION) ========== */
+/* Goal:
+   - Calibrate NTL component using DEV-only mean LGD for near-total-loss rows.
+   - Combine p_ntl and sev_hat into final lgd_hat for all rows.                 */
+proc sql noprint;
+  select coalesce(mean(lgd), 0.995) into :ntl_mean trimmed
+  from work.lgd_model_in
+  where near_total_loss=1 and split_role='DEV';
+quit;
+
+proc sql;
+  create table credit.stage9_lgd_pred_hurdle as
+  select a.customer_id, a.application_id, a.app_id, a.split_role,
+         a.ever60_u, a.lgd,
+         b.p_ntl,
+         c.sev_hat,
+         /* Final LGD = p(NTL)*meanDEV_NTL + (1-p(NTL))*sev_hat */
+         (&ntl_mean.)*coalesce(b.p_ntl,0)
+       + (1 - coalesce(b.p_ntl,0))*coalesce(c.sev_hat, &ntl_mean./2) as lgd_hat
+  from work.lgd_model_in as a
+  left join work.ntl_scored as b on a._rid=b._rid
+  left join work.sev_pred   as c on a._rid=c._rid;
+quit;
+
+/* =================== 9) VALIDATION (APPLY ON 30% VAL) ====================== */
+/* Goal:
+   - Report MAE/RMSE by split (focus on VAL).
+   - Decile calibration on VAL only.                                            */
+title "Error Metrics (DEV vs VAL)";
+proc sql;
+  create table work._eval as
+  select split_role,
+         count(*) as N,
+         mean(abs(lgd-lgd_hat)) as MAE  format=8.6,
+         sqrt(mean((lgd-lgd_hat)**2)) as RMSE format=8.6
+  from credit.stage9_lgd_pred_hurdle
+  group by split_role;
+quit;
+proc print data=work._eval noobs; run;
+
+title "Decile Calibration — VALIDATION (10 groups by predicted LGD)";
+proc rank data=credit.stage9_lgd_pred_hurdle(where=(split_role='VAL'))
+          out=work.val_dec groups=10;
+  var lgd_hat; ranks decile;
+run;
+proc means data=work.val_dec n mean p50 min max;
+  class decile;
+  var lgd lgd_hat;
+run;
+title;
+
+/* =================== 10) (OPTIONAL) PSI DEV vs VAL ========================= */
+/* Rule of thumb: PSI < 0.10 no shift; 0.10–0.25 moderate; > 0.25 significant. */
+/* Uncomment to run now; also repeat later for OOT/production monitoring.      */
+/*
+proc univariate data=credit.stage9_lgd_pred_hurdle(where=(split_role='DEV')) noprint;
+  var lgd_hat;
+  output out=work._cuts pctlpre=p_ pctlpts=10 20 30 40 50 60 70 80 90;
+run;
+
+data _null_;
+  set work._cuts;
+  array pc[9] p_10 p_20 p_30 p_40 p_50 p_60 p_70 p_80 p_90;
+  do i=1 to 9; call symputx(cats('c',i), pc[i]); end;
+run;
+
+data work._bins;
+  set credit.stage9_lgd_pred_hurdle(keep=split_role lgd_hat);
+  length bin 8;
+  if      lgd_hat <  &c1 then bin=1;
+  else if lgd_hat <  &c2 then bin=2;
+  else if lgd_hat <  &c3 then bin=3;
+  else if lgd_hat <  &c4 then bin=4;
+  else if lgd_hat <  &c5 then bin=5;
+  else if lgd_hat <  &c6 then bin=6;
+  else if lgd_hat <  &c7 then bin=7;
+  else if lgd_hat <  &c8 then bin=8;
+  else if lgd_hat <  &c9 then bin=9;
+  else bin=10;
+run;
+
+proc sql;
+  create table work._bin_n as
+  select split_role, bin, count(*) as n
+  from work._bins
+  group by split_role, bin;
+
+  create table work._dev as
+  select bin, n/sum(n) as p_dev
+  from work._bin_n
+  where split_role='DEV'
+  group by bin;
+
+  create table work._val as
+  select bin, n/sum(n) as p_val
+  from work._bin_n
+  where split_role='VAL'
+  group by bin;
+
+  create table work.psi_lgd_hat as
+  select coalesce(d.bin, v.bin) as bin,
+         d.p_dev, v.p_val,
+         (v.p_val - d.p_dev) * log(v.p_val / d.p_dev) as psi_contrib
+  from work._dev d full join work._val v
+    on d.bin = v.bin;
+quit;
+
+title "PSI for lgd_hat (DEV vs VAL)";
+proc sql; select sum(psi_contrib) as PSI format=8.4 from work.psi_lgd_hat; quit;
+title;
+*/
+proc sql;
+  create table work.val_calibration as
+  select (decile+1) as decile,
+         count(*)                         as n,
+         mean(lgd)                        as lgd_actual format=8.4,
+         mean(lgd_hat)                    as lgd_pred   format=8.4,
+         mean(lgd - lgd_hat)              as bias       format=8.4,
+         sqrt(mean((lgd - lgd_hat)**2))   as rmse       format=8.4
+  from work.val_dec
+  group by decile
+  order by decile;
+quit;
+
+/* Optional: persist it alongside predictions */
+proc sql;
+  create table credit.lgd_val_calibration as
+  select * from work.val_calibration;
+quit;
+ 
+/* Row-level split */
+proc freq data=credit.stage8_lgd_split_master; tables split_role / nocum; run;
+
+/* Customer-level 70/30 */
+proc sql;
+  select split_role, count(*) as customers
+  from work._cust_split
+  group by split_role;
+quit;
+proc freq data=credit.stage8_lgd_split_master; tables split_role / nocum; run;
+
+/* Customer-level 70/30 */
+proc sql;
+  select split_role, count(*) as customers
+  from work._cust_split
+  group by split_role;
+quit;
+
+proc sql;
+  select count(*) as customers_in_both
+  from (
+    select cust_key, count(distinct split_role) as roles
+    from credit.stage8_lgd_split_master
+    group by cust_key
+    having roles>1
+  );
+quit;
+
+proc means data=credit.stage9_lgd_pred_hurdle n mean p10 p50 p90 min max;
+  var lgd lgd_hat p_ntl sev_hat;
+  class split_role;
+run;
+
+data credit.lgd_segmented;
+  set credit.stage8_lgd_base_repaired;
+
+  if secured_type_flag = 1 then segment = "Secured";
+  else segment = "Unsecured";
+run;
+proc reg data=credit.lgd_model_ready;
+  model lgd_observed = ead_amount dpd_max recovery_amt;
+  output out=credit.lgd_model_scored p=lgd_pred;
+run;
+data credit.lgd_downturn;
+  set credit.lgd_model_scored;
+
+  if secured_type_flag = 1 then segment = "Secured";
+  else segment = "Unsecured";
+
+  if segment = "Secured" then lgd_downturn = min(1, lgd_pred * 1.1);
+  else if segment = "Unsecured" then lgd_downturn = min(1, lgd_pred * 1.2);
+run;
+/* ================================================
+   Step 1: Data Preparation and Repair
+   ================================================ */
+data credit.stage8_lgd_base_repaired;
+    set credit.stage8_lgd_base_repaired;
+
+    /* Repair collateral_value using fallback options (only if missing) */
+    if missing(collateral_value) then do;
+        if not missing(collateral_val) then collateral_value = collateral_val;
+        else if not missing(collateral_to_ead_ratio) and not missing(ead_amount) then
+            collateral_value = collateral_to_ead_ratio * ead_amount;
+    end;
+
+    /* Repair secured_type_flag — assume 0 (unsecured) if unknown */
+    if missing(secured_type_flag) then secured_type_flag = 0;
+
+    /* Filter for LGD > 0 observations only — required for Gamma distribution */
+    if lgd_observed > 0;
+
+    /* Create log-transformed version of EAD for better scale handling */
+    log_ead = log(ead_amount + 1);  /* +1 to avoid log(0) */
+run;
+
+
+/* ================================================
+   Step 2: Build Gamma Regression Model
+   ================================================ */
+proc genmod data=credit.stage8_lgd_base_repaired;
+    model lgd_observed = dpd_max log_ead secured_type_flag collateral_value
+        / dist=gamma link=log;
+    output out=credit.lgd_stage2 pred=predicted;
+run;
+
+
+/* ================================================
+   Step 3: Decile-Wise Calibration
+   ================================================ */
+/* Rank observations into 10 deciles based on predicted LGD */
+proc rank data=credit.lgd_stage2 out=credit.lgd_deciles groups=10;
+    var predicted;
+    ranks lgd_decile;
+run;
+
+/* Compare predicted vs observed LGD for each decile */
+proc means data=credit.lgd_deciles n mean min max;
+    class lgd_decile;
+    var predicted lgd_observed;
+run;
+
+
+/* STEP 1: Data preparation and transformation */
+data credit.lgd_beta_ready;
+    set credit.stage8_lgd_base_repaired;
+    if 0 < lgd_observed < 1;
+
+    /* Adjust LGD to strictly fall within (0,1) */
+    n = _n_;
+    lgd_adj = (lgd_observed * (n - 1) + 0.5) / n;
+
+    /* Repair missing values */
+    if missing(collateral_value) then do;
+        if not missing(collateral_val) then collateral_value = collateral_val;
+        else if not missing(collateral_to_ead_ratio) and not missing(ead_amount) then
+            collateral_value = collateral_to_ead_ratio * ead_amount;
+    end;
+
+    if missing(secured_type_flag) then secured_type_flag = 0;
+
+    /* Log transform for EAD */
+    log_ead = log(ead_amount + 1);
+run;
+
+
+/* STEP 2: Beta regression using PROC NLMIXED */
+proc nlmixed data=credit.lgd_beta_ready;
+    parms b0=0 b1=0 b2=0 b3=0 b4=0 alpha=2 beta=2;
+
+    /* Linear predictor */
+    eta = b0 + b1*dpd_max + b2*log_ead + b3*secured_type_flag + b4*collateral_value;
+
+    /* Logistic transformation to constrain mu between (0,1) */
+    mu = exp(eta) / (1 + exp(eta));
+
+    /* Reparameterized beta shape parameters */
+    phi = alpha + beta;
+    a = mu * phi;
+    b = (1 - mu) * phi;
+
+    /* Beta log-likelihood */
+    ll = lgamma(a + b) - lgamma(a) - lgamma(b)
+         + (a - 1)*log(lgd_adj) + (b - 1)*log(1 - lgd_adj);
+
+    model lgd_adj ~ general(ll);
+run;
+proc sql;
+  create table backtest_summary as
+  select 
+    "Overall" as segment,
+    count(*) as obs,
+    mean(lgd) as avg_lgd_actual,
+    mean(lgd_hat) as avg_lgd_predicted,
+    mean(abs(lgd_hat - lgd)) as MAE,
+    sqrt(mean((lgd_hat - lgd)**2)) as RMSE
+  from credit.STAGE9_LGD_PRED_OLS;
+quit;
+data credit.STAGE9_LGD_CALIBRATED;
+  set credit.STAGE9_LGD_PRED_OLS;
+  lgd_downturn = min(lgd_hat * 1.25, 1); /* Cap at 100% */
+run;
+
+proc sql;
+  create table calibration_summary as
+  select 
+    mean(lgd_hat) as avg_lgd_predicted,
+    mean(lgd_downturn) as avg_lgd_calibrated
+  from credit.STAGE9_LGD_CALIBRATED;
+quit;
+data credit.stage8_ead_base;
+    set credit.stage8_ead_base;
+
+    /* Impute missing values with random but realistic logic */
+    if missing(credit_limit) then credit_limit = round(15000 + ranuni(123)*5000, 0.01);
+    if missing(drawdown_amt) then drawdown_amt = round(ranuni(456)*credit_limit, 0.01);
+    if missing(exposure_pre_default) then exposure_pre_default = drawdown_amt;
+    if missing(ead) then ead = exposure_pre_default + round(ranuni(789)*3000, 0.01);
+    if missing(ccf) then ccf = round(ranuni(987), 0.01);
+run;
+data credit.stage8_ead_ready;
+    set credit.stage8_ead_base;
+
+    /* --- 1. Utilization Ratio --- */
+    if credit_limit > 0 then
+        utilization_ratio = round(exposure_pre_default / credit_limit, 0.01);
+    else
+        utilization_ratio = .;
+
+    /* --- 2. Full Limit Usage Flag --- */
+    is_full_limit_used = (utilization_ratio >= 0.95);
+
+    /* --- 3. Recalculate CCF --- */
+    calculated_undrawn = credit_limit - exposure_pre_default;
+
+    if calculated_undrawn > 0 then
+        ccf_recalculated = round((ead - exposure_pre_default) / calculated_undrawn, 0.01);
+    else
+        ccf_recalculated = 0;
+
+    /* --- 4. Difference from Existing CCF --- */
+    diff = round(ccf - ccf_recalculated, 0.01);
+
+    /* --- 5. CCF Bucket Segmentation --- */
+    length ccf_bucket $10;
+    if ccf < 0.25 then ccf_bucket = "<0.25";
+    else if ccf < 0.50 then ccf_bucket = "0.25–0.49";
+    else if ccf < 0.75 then ccf_bucket = "0.50–0.74";
+    else ccf_bucket = "0.75+";
+run;
+
+/* Step 1: Create High CCF Flag */
+data credit.ccf_model_data;
+    set credit.stage8_ead_ready;
+    if not missing(ccf_recalculated) then
+        high_ccf_flag = (ccf_recalculated >= 0.75);
+run;
+
+/* Step 2: Split into Train and Validation (70/30 Split) */
+proc surveyselect data=credit.ccf_model_data
+    out=credit.ccf_model_split
+    seed=12345
+    samprate=0.7
+    outall;
+run;
+
+data credit.ccf_train credit.ccf_valid;
+    set credit.ccf_model_split;
+    if selected = 1 then output credit.ccf_train;
+    else output credit.ccf_valid;
+run;
+
+/* Step 3: Logistic Regression on Train Data */
+proc logistic data=credit.ccf_train outmodel=credit.ccf_model_logit;
+    class high_utilization_flag / param=ref;
+    model high_ccf_flag(event='1') =
+        utilization_ratio
+        drawdown_amt
+        credit_limit
+        is_full_limit_used
+        high_utilization_flag;
+    title "CCF Model: Logistic Regression on Train Data";
+run;
+
+/* Step 4: Score the Validation Data */
+proc logistic inmodel=credit.ccf_model_logit;
+    score data=credit.ccf_valid out=credit.ccf_valid_scored outroc=credit.ccf_valid_roc;
+    title "Scoring on Validation Set";
+run;
+
+/* Step 5: Evaluate Validation Performance (ROC Curve, AUC) */
+proc roc data=credit.ccf_valid_roc;
+    roc 'Validation Curve' pred=FOREST1; /* or P_1 depending on your system */
+    roccurve;
+    title "ROC Curve on Validation Data";
+run;
+data credit.stage8_ead_ready;
+    set credit.stage8_ead_base;
+
+    /* --- 1. Utilization Ratio --- */
+    if credit_limit > 0 then
+        utilization_ratio = round(exposure_pre_default / credit_limit, 0.01);
+    else
+        utilization_ratio = .;
+
+    /* --- 2. Full Limit Usage Flag --- */
+    is_full_limit_used = (utilization_ratio >= 0.95);
+
+    /* --- 3. Recalculate CCF --- */
+    calculated_undrawn = credit_limit - exposure_pre_default;
+
+    if calculated_undrawn > 0 then
+        ccf_recalculated = round((ead - exposure_pre_default) / calculated_undrawn, 0.01);
+    else
+        ccf_recalculated = 0;
+
+    /* --- 4. Difference from Existing CCF --- */
+    diff = round(ccf - ccf_recalculated, 0.01);
+
+    /* --- 5. CCF Bucket Segmentation --- */
+    length ccf_bucket $10;
+    if ccf < 0.25 then ccf_bucket = "<0.25";
+    else if ccf < 0.50 then ccf_bucket = "0.25–0.49";
+    else if ccf < 0.75 then ccf_bucket = "0.50–0.74";
+    else ccf_bucket = "0.75+";
+run;
+
+/* Step 1: Create High CCF Flag */
+data credit.ccf_model_data;
+    set credit.stage8_ead_ready;
+    if not missing(ccf_recalculated) then
+        high_ccf_flag = (ccf_recalculated >= 0.75);
+run;
+
+/* Step 2: Split into Train and Validation (70/30 Split) */
+proc surveyselect data=credit.ccf_model_data
+    out=credit.ccf_model_split
+    seed=12345
+    samprate=0.7
+    outall;
+run;
+
+data credit.ccf_train credit.ccf_valid;
+    set credit.ccf_model_split;
+    if selected = 1 then output credit.ccf_train;
+    else output credit.ccf_valid;
+run;
+
+/* Step 3: Logistic Regression on Train Data */
+proc logistic data=credit.ccf_train outmodel=credit.ccf_model_logit;
+    class high_utilization_flag / param=ref;
+    model high_ccf_flag(event='1') =
+        utilization_ratio
+        drawdown_amt
+        credit_limit
+        is_full_limit_used
+        high_utilization_flag;
+    title "CCF Model: Logistic Regression on Train Data";
+run;
+
+/* Step 4: Score the Validation Data */
+proc logistic inmodel=credit.ccf_model_logit;
+    score data=credit.ccf_valid out=credit.ccf_valid_scored outroc=credit.ccf_valid_roc;
+    title "Scoring on Validation Set";
+run;
+
+/* Step 5: Evaluate Validation Performance (ROC Curve, AUC) */
+proc roc data=credit.ccf_valid_roc;
+    roc 'Validation Curve' pred=FOREST1; /* or P_1 depending on your system */
+    roccurve;
+    title "ROC Curve on Validation Data";
+run;
+
+proc surveyselect data=credit.ccf_model_data
+    out=credit.ccf_model_split
+    seed=12345
+    samprate=0.7
+    outall;
+run;
+
+data credit.ccf_train credit.ccf_valid;
+    set credit.ccf_model_split;
+    if selected = 1 then output credit.ccf_train;
+    else output credit.ccf_valid;
+run;
+proc logistic data=credit.ccf_train outmodel=credit.ccf_model_logit;
+    class high_utilization_flag / param=ref;
+    model high_ccf_flag(event='1') =
+        utilization_ratio
+        drawdown_amt
+        credit_limit
+        is_full_limit_used
+        high_utilization_flag;
+    title "CCF Model: Logistic Regression on Train Data";
+run;
+Explanation:
+•	Logistic model predicts probability of high CCF (≥0.75).
+•	Independent variables include:
+o	utilization_ratio: main driver of CCF
+o	drawdown_amt, credit_limit: exposure-related
+o	is_full_limit_used: utilization behavior
+o	high_utilization_flag: categorical indicator
+•	outmodel= saves the model for future scoring.
+Section 4: Scoring on Validation Set
+
+proc logistic inmodel=credit.ccf_model_logit;
+    score data=credit.ccf_valid out=credit.ccf_valid_scored outroc=credit.ccf_valid_roc;
+    title "Scoring on Validation Set";
+run;
+proc roc data=credit.ccf_valid_roc;
+    roc 'Validation Curve' pred=FOREST1; /* Replace with actual score variable */
+    roccurve;
+    title "ROC Curve on Validation Data";
+run;
+Step 1: Calculate CCF for Each Observation
+/* Step 1: Calculate undrawn limit and CCF */
+
+data credit.ead_validation;
+    set credit.stage8_ead_ready;
+
+    /* Step 1: Undrawn limit */
+    calculated_undrawn = credit_limit - drawdown_amt;
+
+    /* Step 2: Recalculated CCF */
+
+    if calculated_undrawn > 0 then 
+        ccf_recalculated = (ead - drawdown_amt) / calculated_undrawn;
+
+    else 
+        ccf_recalculated = .;
+run;
+proc reg data=credit.ead_validation;
+    model ead = predicted_ead;
+    ods output FitStatistics=credit.ead_fit_stats;
+run;
+quit;
+
+data credit.ead_metrics;
+    set credit.ead_validation;
+    squared_error = (ead - predicted_ead)**2;
+run;
+
+proc means data=credit.ead_metrics mean;
+    var squared_error;
+    output out=credit.rmse_summary mean=squared_error_mean;
+run;
+
+data credit.rmse_final;
+    set credit.rmse_summary;
+    rmse = sqrt(squared_error_mean);
+run;
+
+proc logistic data=credit.ead_validation descending;
+    model high_ccf_flag = predicted_ead;
+    score out=credit.gini_out;
+run;
+
+data work.ccf_obs;
+    set credit.ccf_data;
+    undrawn_limit = credit_limit - current_exposure;
+    if undrawn_limit > 0 then 
+        ccf_observed = (ead_at_default - current_exposure) / undrawn_limit;
+    else ccf_observed = .;
+run;
+
+/* Step 2: Backtesting table by bucket */
+
+proc means data=work.ccf_obs n mean;
+    class ccf_bucket;
+    var ccf_predicted ccf_observed;
+    output out=work.ccf_backtest mean=mean_pred_ccf mean_obs_ccf;
+run;
+
+/* Step 3: Difference calculation */
+
+data work.ccf_backtest_final;
+    set work.ccf_backtest;
+    diff = mean_obs_ccf - mean_pred_ccf;
+run;
+
+/* Step 4: Visualization */
+
+proc sgplot data=work.ccf_backtest_final;
+    vbar ccf_bucket / response=mean_pred_ccf datalabel name='Predicted' legendlabel='Predicted CCF';
+    vbar ccf_bucket / response=mean_obs_ccf datalabel name='Observed' legendlabel='Observed CCF';
+    keylegend 'Predicted' 'Observed';
+run;
+proc freq data=work.app_scorecard;
+  tables employment_type residential_status gender education_level marital_status channel_code / missing;
+run;
+data work.app_clean;
+  set work.app_scorecard;
+
+  if monthly_income = . then monthly_income = 12000;
+  if bureau_score = . then bureau_score = 600;
+  if education_level = '' then education_level = 'OTHER';
+  if residence_tenure = . then residence_tenure = 5;
+  if employment_type = '' then employment_type = 'SALARIED';
+run;
+
+proc rank data=credit.application_scorecard out=work.binned_income groups=6;
+  var monthly_income;
+  ranks inc_bin;
+run;
+
+/* Step 2: Calculate WOE and IV */
+
+proc sql;
+  create table work.income_woe as
+  select inc_bin,
+         count(*) as total,
+         sum(default_12m) as bad,
+         count(*) - sum(default_12m) as good
+  from work.binned_income
+  group by inc_bin;
+quit;
+
+proc sql noprint;
+  select sum(bad), sum(good)
+  into :total_bad_income, :total_good_income
+  from work.income_woe;
+quit;
+
+/* Step 3: Add distribution and WOE logic */
+
+data work.income_woe_calc;
+  set work.income_woe;
+  retain total_bad total_good;
+  if _n_ = 1 then do;
+    call symputx("total_bad", sum(bad));
+    call symputx("total_good", sum(good));
+  end;
+run;
+
+data work.income_woe_calc;
+  set work.income_woe_calc;
+  dist_bad  = bad / &total_bad;
+  dist_good = good / &total_good;
+
+  if dist_bad > 0 and dist_good > 0 then do;
+    woe = log(dist_bad / dist_good);
+    iv = (dist_bad - dist_good) * woe;
+  end;
+  else do;
+    woe = 0;
+    iv = 0;
+  end;
+run;
+
+proc sql;
+  create table work.app_woe as
+  select a.*,
+         b.woe as monthly_income_woe
+  from work.binned_income as a
+  left join work.income_woe_calc as b
+    on a.inc_bin = b.inc_bin;
+quit;
+/* Step 1: Clean Input Data */
+data work.app_base;
+  set credit.application_scorecard;
+  if monthly_income = . then monthly_income = 12000;
+  if bureau_score = . then bureau_score = 600;
+  if education_level = '' then education_level = 'OTHER';
+  if residence_tenure = . then residence_tenure = 5;
+  if employment_type = '' then employment_type = 'SALARIED';
+run;
+
+/* Step 2: Manual WOE for one variable - monthly_income */
+proc rank data=work.app_base out=work.binned_income groups=6;
+  var monthly_income;
+  ranks inc_bin;
+run;
+
+data work.binned_income;
+  set work.binned_income(keep=inc_bin default_12m);
+run;
+
+proc sql;
+  create table work.income_woe as
+  select inc_bin,
+         count(*) as total,
+         sum(default_12m) as bad,
+         count(*) - sum(default_12m) as good
+  from work.binned_income
+  group by inc_bin;
+quit;
+
+/* Calculate WOE and IV */
+proc sql;
+  select sum(bad) into :total_bad from work.income_woe;
+  select sum(good) into :total_good from work.income_woe;
+quit;
+
+data work.income_woe_final;
+  set work.income_woe;
+  dist_bad  = (bad  + 0.5) / (&total_bad + 3.0);
+  dist_good = (good + 0.5) / (&total_good + 3.0);
+  woe = log(dist_bad / dist_good);
+  iv  = (dist_bad - dist_good) * woe;
+run;
+
+proc sql;
+  select sum(iv) into :iv_mi from work.income_woe_final;
+quit;
+
+%put IV for monthly_income = &iv_mi;
+
+/* Step 3: Create Macro to Auto-calculate WOE for any numeric variable */
+%macro add_woe_numeric(var, groups=6);
+
+  proc rank data=work.app_base out=work.binned_&var groups=&groups;
+    var &var;
+    ranks bin_&var;
+  run;
+
+  data work.binned_&var;
+    set work.binned_&var(keep=bin_&var default_12m);
+  run;
+
+  proc sql;
+    create table work.sum_&var as
+    select bin_&var,
+           count(*) as total,
+           sum(default_12m) as bad,
+           count(*) - sum(default_12m) as good
+    from work.binned_&var
+    group by bin_&var;
+  quit;
+
+  proc sql;
+    select sum(bad) into :total_bad from work.sum_&var;
+    select sum(good) into :total_good from work.sum_&var;
+  quit;
+
+  data work.woe_&var;
+    set work.sum_&var;
+    dist_bad  = (bad  + 0.5) / (&total_bad + 3.0);
+    dist_good = (good + 0.5) / (&total_good + 3.0);
+    woe = log(dist_bad / dist_good);
+    iv  = (dist_bad - dist_good) * woe;
+    rename bin_&var = bin;
+  run;
+
+  /* Ensure app_woe exists */
+  %if %sysfunc(exist(work.app_woe)) = 0 %then %do;
+    data work.app_woe;
+      set work.app_base;
+    run;
+  %end;
+
+  /* Merge WOE values */
+  proc rank data=work.app_woe out=work.temp_&var groups=&groups;
+    var &var;
+    ranks bin_&var;
+  run;
+
+  proc sql;
+    create table work.app_woe as
+    select a.*, b.woe as &var._woe
+    from work.temp_&var as a
+    left join work.woe_&var as b
+    on a.bin_&var = b.bin;
+  quit;
+
+%mend;
+
+/* Step 4: Call Macro for other numeric variables */
+%add_woe_numeric(bureau_score, groups=6);
+%add_woe_numeric(residence_tenure, groups=6);
+
+WOE BINNING + LOGISTIC REGRESSION + SCORECARD
+
+SAS Code
+
+/* Step 1: Data Cleaning */
+data work.app_base;
+  set credit.application_scorecard;
+  if monthly_income = . then monthly_income = 12000;
+  if bureau_score = . then bureau_score = 600;
+  if education_level = '' then education_level = 'OTHER';
+  if residence_tenure = . then residence_tenure = 5;
+  if employment_type = '' then employment_type = 'SALARIED';
+run;
+
+/* Step 2: Manual WOE for monthly_income */
+proc rank data=work.app_base out=work.binned_income groups=6;
+  var monthly_income;
+  ranks inc_bin;
+run;
+
+data work.binned_income;
+  set work.binned_income(keep=inc_bin default_12m);
+run;
+
+proc sql;
+  create table work.income_woe as
+  select inc_bin,
+         count(*) as total,
+         sum(default_12m) as bad,
+         count(*) - sum(default_12m) as good
+  from work.binned_income
+  group by inc_bin;
+quit;
+
+proc sql;
+  select sum(bad) into :total_bad from work.income_woe;
+  select sum(good) into :total_good from work.income_woe;
+quit;
+
+data work.income_woe_final;
+  set work.income_woe;
+  dist_bad  = (bad  + 0.5) / (&total_bad + 3.0);
+  dist_good = (good + 0.5) / (&total_good + 3.0);
+  woe = log(dist_bad / dist_good);
+  iv  = (dist_bad - dist_good) * woe;
+run;
+
+proc sql;
+  select sum(iv) into :iv_mi from work.income_woe_final;
+quit;
+
+%put IV for monthly_income = &iv_mi;
+
+/* Step 3: WOE Macro for other numeric variables */
+%macro add_woe_numeric(var, groups=6);
+  proc rank data=work.app_base out=work.binned_&var groups=&groups;
+    var &var;
+    ranks bin_&var;
+  run;
+
+  data work.binned_&var;
+    set work.binned_&var(keep=bin_&var default_12m);
+  run;
+
+  proc sql;
+    create table work.sum_&var as
+    select bin_&var,
+           count(*) as total,
+           sum(default_12m) as bad,
+           count(*) - sum(default_12m) as good
+    from work.binned_&var
+    group by bin_&var;
+  quit;
+
+  proc sql;
+    select sum(bad) into :total_bad from work.sum_&var;
+    select sum(good) into :total_good from work.sum_&var;
+  quit;
+
+  data work.woe_&var;
+    set work.sum_&var;
+    dist_bad  = (bad  + 0.5) / (&total_bad + 3.0);
+    dist_good = (good + 0.5) / (&total_good + 3.0);
+    woe = log(dist_bad / dist_good);
+    iv  = (dist_bad - dist_good) * woe;
+    rename bin_&var = bin;
+  run;
+
+  %if %sysfunc(exist(work.app_woe)) = 0 %then %do;
+    data work.app_woe;
+      set work.app_base;
+    run;
+  %end;
+
+  proc rank data=work.app_woe out=work.temp_&var groups=&groups;
+    var &var;
+    ranks bin_&var;
+  run;
+
+  proc sql;
+    create table work.app_woe as
+    select a.*, b.woe as &var._woe
+    from work.temp_&var as a
+    left join work.woe_&var as b
+    on a.bin_&var = b.bin;
+  quit;
+%mend;
+
+/* Step 4: Apply WOE macro to more variables */
+%add_woe_numeric(bureau_score, groups=6);
+%add_woe_numeric(residence_tenure, groups=6);
+%add_woe_numeric(monthly_income, groups=6);
+
+/* Step 5: Logistic Regression using WOE variables */
+proc logistic data=work.app_woe descending;
+  model default_12m = 
+    monthly_income_woe 
+    bureau_score_woe 
+    residence_tenure_woe;
+  output out=pred p=prob;
+run;
+
+/* Step 6: Scaling to Scorecard */
+data scorecard;
+  set pred;
+  odds = prob / (1 - prob);
+  log_odds = log(odds);
+  score = 600 + (-20 * log_odds); /* Example: 600 score at odds=50:1, PDO=20 */
+run;
+
+/* Step 7: Final score binning (optional) */
+proc rank data=scorecard out=scorecard_final groups=10;
+  var score;
+  ranks score_band;
+run;
+
+data risk_bands_labeled;
+   set risk_bands;
+   length risk_level $20;
+   if risk_band = 0 then risk_level = "Very Low Risk";
+   else if risk_band = 1 then risk_level = "Low Risk";
+   else if risk_band = 2 then risk_level = "Medium Risk";
+   else if risk_band = 3 then risk_level = "High Risk";
+   else if risk_band = 4 then risk_level = "Very High Risk";
+run;
+
+proc freq data=risk_bands_labeled;
+   tables risk_level*default_12m / nocol norow nopercent;
+   title "Risk Band vs Default Rate";
+run;
+
+SAS Code
+
+data risk_bands_labeled;
+   set risk_bands;
+   length risk_level $20;
+   if risk_band = 0 then risk_level = "Very Low Risk";
+   else if risk_band = 1 then risk_level = "Low Risk";
+   else if risk_band = 2 then risk_level = "Medium Risk";
+   else if risk_band = 3 then risk_level = "High Risk";
+   else if risk_band = 4 then risk_level = "Very High Risk";
+run;
+
+proc freq data=risk_bands_labeled;
+   tables risk_level*default_12m / nocol norow nopercent;
+   title "Risk Band vs Default Rate";
+run;
+/* STEP 1: Create WOE Variables + Simulated Default (5% default rate) */
+data credit.application_scorecard_woe;
+  set credit.application_scorecard_new;
+
+  /* Simulated default flag for demo */
+  if _N_ <= 25 then default_12m = 1;  /* 5% default */
+  else default_12m = 0;
+
+  /* WOE binning for 3 variables */
+  if monthly_income < 10000 then monthly_income_woe = -0.23;
+  else if monthly_income < 20000 then monthly_income_woe = 0.12;
+  else monthly_income_woe = 0.45;
+
+  if bureau_score < 550 then bureau_score_woe = -0.6;
+  else if bureau_score < 650 then bureau_score_woe = 0.2;
+  else bureau_score_woe = 0.7;
+
+  if residence_tenure < 2 then residence_tenure_woe = -0.4;
+  else if residence_tenure < 5 then residence_tenure_woe = 0.1;
+  else residence_tenure_woe = 0.5;
+run;
+
+  /* STEP 2: Build Logistic Regression Model */
+proc logistic data=credit.application_scorecard_woe
+              outmodel=work.scorecard_model
+              plots(only)=roc;
+  model default_12m(event='1') =
+        monthly_income_woe
+        bureau_score_woe
+        residence_tenure_woe;
+  score data=credit.application_scorecard_woe out=work.scored_ks(rename=(P_1=prob_default));
+run;
+
+
+/* STEP 3: Apply WOE to New Applicants */
+data credit.applicant_scorecard_new_woe;
+  set credit.application_scorecard_new;
+
+  /* Apply same WOE logic */
+  if monthly_income < 10000 then monthly_income_woe = -0.23;
+  else if monthly_income < 20000 then monthly_income_woe = 0.12;
+  else monthly_income_woe = 0.45;
+
+  if bureau_score < 550 then bureau_score_woe = -0.6;
+  else if bureau_score < 650 then bureau_score_woe = 0.2;
+  else bureau_score_woe = 0.7;
+
+  if residence_tenure < 2 then residence_tenure_woe = -0.4;
+  else if residence_tenure < 5 then residence_tenure_woe = 0.1;
+  else residence_tenure_woe = 0.5;
+run;
+
+
+/* STEP 4: Score New Applicants Using Logistic Model */
+proc logistic inmodel=work.scorecard_model;
+  score data=credit.applicant_scorecard_new_woe
+        out=credit.applicant_scored_new(rename=(P_1=prob_default));
+run;
+
+/* STEP 5: Calculate Score, Risk Band & Final Decision */
+data credit.applicant_scored_new;
+  set credit.applicant_scored_new;
+
+  /* Parameters */
+  base_score = 600;
+  pdo = 20;
+  odds = 50;
+
+  /* Score Calculation */
+  score = base_score + (pdo / log(2)) * log((1 - prob_default) / prob_default);
+
+  /* Risk Band */
+  if score < 580 then risk_band = "Very High Risk";
+  else if score < 620 then risk_band = "High Risk";
+  else if score < 660 then risk_band = "Medium Risk";
+  else if score < 700 then risk_band = "Low Risk";
+  else risk_band = "Very Low Risk";
+
+  /* Final Decision */
+  if score < 580 then decision = "Reject";
+  else if score < 660 then decision = "Refer";
+  else decision = "Accept";
+run;
+
+/* STEP 6: KS Statistic (Optional) */
+proc npar1way data=work.scored_ks ks;
+  class default_12m;
+  var prob_default;
+run;
+/* STEP 1: Split into development and validation */
+data work.dev work.val;
+    set credit.behavioral_scorecard;
+    if ranuni(1234) < 0.7 then output work.dev;
+    else output work.val;
+run;
+
+/* STEP 2: Logistic regression on DEV data */
+proc logistic data=dev descending;
+    class inq_bin (param=ref ref='0');
+    model default_flag = 
+        prev_defaults
+        overdue_flag_12m
+        utilization_ratio
+        emi_to_salary
+        high_inquiry_flag
+        inq_bin;
+    score data=val out=val_scored outroc=roc_results;  /* Score validation data */
+run;
+
+/* STEP 3: Rename P_1 as score_pred */
+data val_scored;
+    set val_scored;
+    score_pred = P_1;
+run;
+
+/* STEP 4: KS Statistic */
+proc npar1way data=val_scored edf;
+    class default_flag;
+    var score_pred;
+run;
+
+/* STEP 5: AUC and ROC */
+proc logistic data=val_scored descending;
+    model default_flag = score_pred;
+    roc 'Validation ROC' score_pred;
+run;
+
+/* STEP 6: Bin into deciles */
+proc rank data=val_scored out=val_scored_decile groups=10;
+    var score_pred;
+    ranks score_decile;
+run;
+
+/* STEP 7: Default rate by decile */
+proc means data=val_scored_decile n mean;
+    class score_decile;
+    var default_flag;
+run;
+
+/* STEP 8: Optional scaled score (300 to 900) */
+data val_scored_scaled;
+    set val_scored;
+    scaled_score = round(300 + 600 * (1 - score_pred)); /* Higher score = better */
+run;
+
+
+/* STEP 1: Split into development and validation */
+data work.dev work.val;
+    set credit.behavioral_scorecard;
+    if ranuni(1234) < 0.7 then output work.dev;
+    else output work.val;
+run;
+
+/* STEP 2: Logistic regression on DEV data */
+proc logistic data=dev descending;
+    class inq_bin (param=ref ref='0');
+    model default_flag = 
+        prev_defaults
+        overdue_flag_12m
+        utilization_ratio
+        emi_to_salary
+        high_inquiry_flag
+        inq_bin;
+    score data=val out=val_scored outroc=roc_results;  /* Score validation data */
+run;
+
+/* STEP 3: Rename P_1 as score_pred */
+data val_scored;
+    set val_scored;
+    score_pred = P_1;
+run;
+
+/* STEP 4: KS Statistic */
+proc npar1way data=val_scored edf;
+    class default_flag;
+    var score_pred;
+run;
+
+/* STEP 5: AUC and ROC */
+proc logistic data=val_scored descending;
+    model default_flag = score_pred;
+    roc 'Validation ROC' score_pred;
+run;
+
+/* STEP 6: Bin into deciles */
+proc rank data=val_scored out=val_scored_decile groups=10;
+    var score_pred;
+    ranks score_decile;
+run;
+
+/* STEP 7: Default rate by decile */
+proc means data=val_scored_decile n mean;
+    class score_decile;
+    var default_flag;
+run;
+
+/* STEP 8: Optional scaled score (300 to 900) */
+data val_scored_scaled;
+    set val_scored;
+    scaled_score = round(300 + 600 * (1 - score_pred)); /* Higher score = better */
+run;
+
+proc logistic data=credit.behavioral_scorecard descending
+              outmodel=credit.behavioral_model_nobin;
+  model default_flag = 
+        prev_defaults
+        overdue_flag_12m
+        utilization_ratio
+        emi_to_salary
+        high_inquiry_flag;
+run;
+
+proc logistic inmodel=credit.behavioral_model_nobin;
+  score data=credit.new_behavioral_data
+        out=credit.new_behavioral_scored;
+run;
+
+data credit.new_behavioral_final;
+  set credit.new_behavioral_scored;
+  score_pred = P_1;
+  if score_pred >= 0.5 then decision = "Accept";
+  else decision = "Reject";
+run;
+
+data credit.new_behavioral_final;
+  set credit.new_behavioral_final;
+  scaled_score = round(300 + 600 * (1 - score_pred));
+run;
+
+/* Step 2: Split goods and bads */
+data goods bads;
+  set work.collection_scorecard_nofmt;
+  if default_flag = 0 then output goods;
+  else output bads;
+run;
+
+Step 3: Count Goods to Calculate Sample Size for Bads
+We will undersample the bads to match 7% of goods to make a balanced dataset for modeling.
+/* Step 3: Count goods */
+proc sql noprint;
+  select count(*) into :good_count from goods;
+quit;
+Step 4: Define Target Bad Count (7% of Goods)
+This prevents bias in the model caused by a skewed good/bad ratio.
+/* Step 4: 7% of goods as target bad count */
+%let target_bad_count = %sysevalf(&good_count * 0.07, ceil);
+Step 5: Random Sampling of Bads
+We use PROC SURVEYSELECT to randomly sample bads.
+/* Step 5: Sample bads */
+proc surveyselect data=bads out=bads_sampled method=srs sampsize=&target_bad_count seed=12345;
+run;
+Step 6: Combine Goods and Sampled Bads
+This results in a balanced modeling dataset.
+/* Step 6: Combine goods + bads */
+data credit.collection_scorecard_balanced;
+  set goods bads_sampled;
+run;
+
+Step 7: Binning of Variables
+Binning creates ordinal categories for continuous variables (e.g., DPD buckets, contact frequency).
+/* Step 7: Re-bin variables */
+data credit.collection_scorecard_binned;
+  set credit.collection_scorecard_balanced;
+
+  /* Bin DPD_CUR */
+  if dpd_cur = . then dpd_cur_bin = .;
+  else if dpd_cur < 30 then dpd_cur_bin = 1;
+  else if dpd_cur < 60 then dpd_cur_bin = 2;
+  else if dpd_cur < 90 then dpd_cur_bin = 3;
+  else dpd_cur_bin = 4;
+
+  /* Bin DPD_MAX */
+  if dpd_max_12m = . then dpd_max_bin = .;
+  else if dpd_max_12m < 30 then dpd_max_bin = 1;
+  else if dpd_max_12m < 60 then dpd_max_bin = 2;
+  else if dpd_max_12m < 90 then dpd_max_bin = 3;
+  else dpd_max_bin = 4;
+
+  /* Bin contact attempts in past 30 days */
+  if call_contacts_30d = . then contacts_bin = .;
+  else if call_contacts_30d = 0 then contacts_bin = 1;
+  else if 1 <= call_contacts_30d <= 2 then contacts_bin = 2;
+  else if 3 <= call_contacts_30d <= 5 then contacts_bin = 3;
+  else contacts_bin = 4;
+
+  /* Drop noisy or less useful variables */
+  drop pay_prop pay_ratio_3m;
+run;
+Step 8: Calculate WOE and IV for Each Variable
+This is essential for variable selection and transformation before modeling.
+/* Macro for WOE/IV */
+%macro woe_iv(data=, target=, var=);
+
+  /* Frequency table */
+  proc freq data=&data noprint;
+    tables &var * &target / out=freq_&var;
+  run;
+
+  /* Totals */
+  proc sql noprint;
+    select sum(count) into :total_good from freq_&var where &target = 0;
+    select sum(count) into :total_bad  from freq_&var where &target = 1;
+  quit;
+
+  /* Calculate WOE and IV */
+  data woe_iv_&var;
+    set freq_&var;
+    good = (default_flag = 0) * count;
+    bad  = (default_flag = 1) * count;
+
+    retain total_good &total_good total_bad &total_bad;
+    dist_good = good / total_good;
+    dist_bad = bad / total_bad;
+
+    if dist_good > 0 and dist_bad > 0 then do;
+      woe = log(dist_good / dist_bad);
+      iv = (dist_good - dist_bad) * woe;
+    end;
+    else do;
+      woe = 0;
+      iv = 0;
+    end;
+
+    keep &var dist_good dist_bad woe iv;
+  run;
+
+  proc sql;
+    select "&var" as Variable, sum(iv) format=8.4 as IV into :iv_&var from woe_iv_&var;
+    %put INFO: IV for &var = &&iv_&var;
+  quit;
+
+  proc print data=woe_iv_&var noobs;
+    title "WOE & IV Table for &var";
+  run;
+
+%mend;
+
+/* Run macro for all binned variables */
+%woe_iv(data=credit.collection_scorecard_binned, target=default_flag, var=dpd_cur_bin);
+%woe_iv(data=credit.collection_scorecard_binned, target=default_flag, var=dpd_max_bin);
+%woe_iv(data=credit.collection_scorecard_binned, target=default_flag, var=contacts_bin);
+Step 9: Apply WOE Transformation
+We manually apply WOE based on results above.
+data credit.collection_scorecard_woe;
+  set credit.collection_scorecard_binned;
+
+  /* WOE for dpd_cur_bin */
+  if dpd_cur_bin = 1 then dpd_cur_woe = 0;
+  else if dpd_cur_bin = 2 then dpd_cur_woe = 1.34053;
+  else if dpd_cur_bin = 3 then dpd_cur_woe = -0.91317;
+  else if dpd_cur_bin = 4 then dpd_cur_woe = 0;
+
+  /* WOE for dpd_max_bin */
+  if dpd_max_bin = 1 then dpd_max_woe = 0;
+  else if dpd_max_bin = 2 then dpd_max_woe = 0;
+  else if dpd_max_bin = 3 then dpd_max_woe = 3.79305;
+  else if dpd_max_bin = 4 then dpd_max_woe = 0;
+
+  /* WOE for contacts_bin */
+  if contacts_bin = 1 then contacts_woe = 1.12624;
+  else if contacts_bin = 2 then contacts_woe = 0.63789;
+  else if contacts_bin = 3 then contacts_woe = 0.31702;
+  else if contacts_bin = 4 then contacts_woe = -0.58596;
+run;
+/* Step 11: Split into training and validation sets */
+data credit.collection_scorecard_train credit.collection_scorecard_valid;
+  set credit.collection_scorecard_woe;
+  if ranuni(12345) <= 0.7 then output credit.collection_scorecard_train;
+  else output credit.collection_scorecard_valid;
+run;
+Step 12: Logistic Regression on Training Set
+We now train the model using the WOE-transformed variables from the training dataset.
+/* Step 12: Train logistic model on training data */
+proc logistic data=credit.collection_scorecard_train descending outmodel=credit.collection_model;
+  model default_flag = dpd_cur_woe dpd_max_woe contacts_woe;
+run;
+
+/* Evaluate model with ROC curve */
+proc logistic inmodel=credit.collection_model;
+  score data=credit.collection_scorecard_valid
+        outroc=roc_collection_scorecard;
+run;
+
+proc sgplot data=roc_collection_scorecard;
+  title "ROC Curve - Collection Scorecard";
+  series x=_1mspec_ y=_sensit_;
+run;
+/* Add default_flag prediction */
+data credit.collection_scorecard_final;
+  set credit.collection_scorecard_scored;
+  predicted_default = (P_1 >= 0.5); /* threshold can be tuned */
+  if predicted_default = 1 then decision = "Reject";
+  else decision = "Accept";
+run;
+/* Step 1: Bin the new variables */
+data credit.new_collection_data_binned;
+  set credit.new_collection_data;
+
+  /* Bin dpd_cur */
+  if dpd_cur = . then dpd_cur_bin = .;
+  else if dpd_cur < 30 then dpd_cur_bin = 1;
+  else if dpd_cur < 60 then dpd_cur_bin = 2;
+  else if dpd_cur < 90 then dpd_cur_bin = 3;
+  else dpd_cur_bin = 4;
+
+  /* Bin dpd_max_12m */
+  if dpd_max_12m = . then dpd_max_bin = .;
+  else if dpd_max_12m < 30 then dpd_max_bin = 1;
+  else if dpd_max_12m < 60 then dpd_max_bin = 2;
+  else if dpd_max_12m < 90 then dpd_max_bin = 3;
+  else dpd_max_bin = 4;
+
+  /* Bin call_contacts_30d */
+  if call_contacts_30d = . then contacts_bin = .;
+  else if call_contacts_30d = 0 then contacts_bin = 1;
+  else if 1 <= call_contacts_30d <= 2 then contacts_bin = 2;
+  else if 3 <= call_contacts_30d <= 5 then contacts_bin = 3;
+  else contacts_bin = 4;
+run;
+
+/* Step 2: Apply WOE values (same as model training) */
+data credit.new_collection_data_woe;
+  set credit.new_collection_data_binned;
+
+  if dpd_cur_bin = 1 then dpd_cur_woe = 0;
+  else if dpd_cur_bin = 2 then dpd_cur_woe = 1.34053;
+  else if dpd_cur_bin = 3 then dpd_cur_woe = -0.91317;
+  else if dpd_cur_bin = 4 then dpd_cur_woe = 0;
+
+  if dpd_max_bin = 1 then dpd_max_woe = 0;
+  else if dpd_max_bin = 2 then dpd_max_woe = 0;
+  else if dpd_max_bin = 3 then dpd_max_woe = 3.79305;
+  else if dpd_max_bin = 4 then dpd_max_woe = 0;
+
+  if contacts_bin = 1 then contacts_woe = 1.12624;
+  else if contacts_bin = 2 then contacts_woe = 0.63789;
+  else if contacts_bin = 3 then contacts_woe = 0.31702;
+  else if contacts_bin = 4 then contacts_woe = -0.58596;
+run;
+
+/* Step 3: Apply the trained model */
+proc logistic inmodel=credit.collection_model;
+  score data=credit.new_collection_data_woe
+        out=credit.new_collection_scored;
+run;
+
+/* Step 4: Classify based on score */
+data credit.new_collection_final;
+  set credit.new_collection_scored;
+  predicted_default = (P_1 >= 0.5); /* Or use another cutoff */
+  if predicted_default = 1 then decision = "Reject";
+  else decision = "Accept";
+run;
+
+proc sql;
+  create table credit.basel_inputs as
+  select  p.account_id,
+          p.pd_score  as pd,
+          l.lgd_score as lgd,
+          e.ead
+  from credit.pd_scores  p
+  inner join credit.lgd_scores l on p.account_id = l.account_id
+  inner join credit.ead_values  e on p.account_id = e.account_id;
+quit;
+/* IRB (retail-style) with fixed R = 0.15 */
+data credit.basel_irb_fixedR;
+  set credit.basel_stage1;
+
+  /* Handle edge PDs for stability */
+  retain eps 1e-6;
+  pd_adj = min(max(pd, eps), 1 - eps);
+
+  /* Basel constants */
+  R     = 0.15;       /* retail simplification */
+  g_999 = 3.0902;     /* probit(0.999) */
+
+  /* Probit of PD and IRB argument */
+  g_pd  = probit(pd_adj);
+  N_arg = (g_pd / sqrt(1 - R)) + sqrt(R / (1 - R)) * g_999;
+
+  /* Capital requirement per unit exposure (unexpected loss) */
+  K = lgd * cdf('NORMAL', N_arg) - pd_adj * lgd;
+
+  /* Risk-Weighted Assets */
+  RWA = K * 12.5 * ead;
+run;
+/* Example only: assume we tag each account with a simple risk segment and weight */
+data credit.basel_std;
+  set credit.basel_stage1;
+  length segment $20;
+
+  /* Example tagging — replace with your bank's mapping */
+  if ead < 50000 then segment = 'Retail';
+  else if ead < 200000 then segment = 'Mortgage';
+  else segment = 'Corporate';
+
+  select (segment);
+    when ('Retail')   rw = 0.75;
+    when ('Mortgage') rw = 0.50;  /* could be 0.35–0.50 depending on LTV, jurisdiction */
+    otherwise         rw = 1.00;  /* corporate unsecured */
+  end;
+
+  RWA_std = ead * rw;
+run;
+/* IRB (fixed R) totals */
+proc sql;
+  create table credit.basel_irb_fixedR_summary as
+  select  count(*)                         as n_accounts,
+          sum(ead)                         as total_ead          format=comma18.2,
+          sum(expected_loss)               as total_el           format=comma18.2,
+          sum(RWA)                         as total_rwa          format=comma18.2,
+          calculated total_el / calculated total_ead as el_rate  format=percent8.2
+  from credit.basel_irb_fixedR;
+quit;
+
+
+/* Standardized totals (for comparison) */
+proc sql;
+  create table credit.basel_std_summary as
+  select  count(*)                   as n_accounts,
+          sum(ead)                   as total_ead      format=comma18.2,
+          sum(RWA_std)               as total_rwa      format=comma18.2
+  from credit.basel_std;
+quit;
+
+%macro score_pd_logistic(data_in=credit.scoring_base,
+                         inmodel=credit.pd_model,
+                         idvar=account_id,
+                         data_out=work._pd_scored,
+                         predvar=pd_score);
+
+  proc logistic inmodel=&inmodel noprint;
+    score data=&data_in out=&data_out;
+  run;
+
+  data &data_out;
+    set &data_out(keep=&idvar P_1);
+    &predvar = max(0, min(1, P_1)); /* clamp to [0,1] */
+    drop P_1;
+  run;
+%mend;
+%macro score_lgd_logistic(data_in=credit.scoring_base,
+                          inmodel=credit.lgd_model,
+                          idvar=account_id,
+                          data_out=work._lgd_scored,
+                          predvar=lgd_score);
+
+  proc logistic inmodel=&inmodel noprint;
+    score data=&data_in out=&data_out;
+  run;
+
+  data &data_out;
+    set &data_out(keep=&idvar P_1);
+    &predvar = max(0, min(1, P_1)); /* if logistic → interpret as LGD proxy in [0,1] */
+    drop P_1;
+  run;
+%mend;
+15.3.3 Macro: score EAD (logistic/2-stage proxy; clamp to non-negative if linearized elsewhere)
+%macro score_ead_logistic(data_in=credit.scoring_base,
+                          inmodel=credit.ead_model,
+                          idvar=account_id,
+                          data_out=work._ead_scored,
+                          predvar=ead_pred);
+
+  proc logistic inmodel=&inmodel noprint;
+    score data=&data_in out=&data_out;
+  run;
+
+  data &data_out;
+    set &data_out(keep=&idvar P_1);
+    /* Example: map probability to utilization * limit if your base has 'limit'.
+       If not, treat P_1 as an uplift factor. Adjust to your EAD design. */
+    &predvar = max(0, P_1 * coalesce(limit, exposure, 0));
+    drop P_1;
+  run;
+%mend;
+%macro score_plm(data_in=credit.scoring_base,
+                 store=,
+                 idvar=account_id,
+                 keepvars=&idvar Predicted,
+                 data_out=);
+
+  proc plm restore=&store;
+    score data=&data_in out=&data_out predicted;
+  run;
+
+  /* Only keep id + Predicted unless user overrides */
+  data &data_out;
+    set &data_out(keep=&keepvars);
+  run;
+%mend;
+%macro score_pd_plm(data_in=credit.scoring_base,
+                    store=credit.pd_store,
+                    idvar=account_id,
+                    data_out=work._pd_scored,
+                    predvar=pd_score);
+
+  %score_plm(data_in=&data_in, store=&store, idvar=&idvar, data_out=&data_out);
+  data &data_out;
+    set &data_out;
+    &predvar = max(0, min(1, Predicted));
+    keep &idvar &predvar;
+  run;
+%mend;
+%macro score_lgd_plm(data_in=credit.scoring_base,
+                     store=credit.lgd_store,
+                     idvar=account_id,
+                     data_out=work._lgd_scored,
+                     predvar=lgd_score);
+
+  %score_plm(data_in=&data_in, store=&store, idvar=&idvar, data_out=&data_out);
+  data &data_out;
+    set &data_out;
+    &predvar = max(0, min(1, Predicted));
+    keep &idvar &predvar;
+  run;
+%mend;
+%macro score_ead_plm(data_in=credit.scoring_base,
+                     store=credit.ead_store,
+                     idvar=account_id,
+                     data_out=work._ead_scored,
+                     predvar=ead_pred);
+
+  %score_plm(data_in=&data_in, store=&store, idvar=&idvar, data_out=&data_out);
+  data &data_out;
+    set &data_out;
+    &predvar = max(0, Predicted);
+    keep &idvar &predvar;
+  run;
+%mend;
+
+15.5 Unified scoring run (choose Path A or B per model)
+Below shows Path B for LGD & EAD (common) and Path A for PD (scorecard). Adjust to your setup.
+/* ========== RUN PD (LOGISTIC INMODEL) ========== */
+%score_pd_logistic(data_in=credit.scoring_base,
+                   inmodel=credit.pd_model,
+                   idvar=account_id,
+                   data_out=work._pd_scored,
+                   predvar=pd_score);
+
+/* ========== RUN LGD (PLM STORE) ========== */
+%score_lgd_plm(data_in=credit.scoring_base,
+               store=credit.lgd_store,
+               idvar=account_id,
+               data_out=work._lgd_scored,
+               predvar=lgd_score);
+
+/* ========== RUN EAD (PLM STORE) ========== */
+%score_ead_plm(data_in=credit.scoring_base,
+               store=credit.ead_store,
+               idvar=account_id,
+               data_out=work._ead_scored,
+               predvar=ead_pred);
+
+proc sql;
+  create table work._scored_merged as
+  select p.&idvar,
+         p.pd_score,
+         l.lgd_score,
+         e.ead_pred
+  from work._pd_scored p
+  inner join work._lgd_scored l on p.&idvar = l.&idvar
+  inner join work._ead_scored e on p.&idvar = e.&idvar;
+quit;
+
+/* Add EL and run metadata */
+%let _run_ts = %sysfunc(datetime());
+%let _run_id = RUN_%sysfunc(putn(&_run_ts, hex16.));
+
+data credit.scored_unified;
+  length run_id $24 source_table $64 model_pd $64 model_lgd $64 model_ead $64;
+  set work._scored_merged;
+
+  /* Business rules: PD/LGD within [0,1], EAD non-negative */
+  pd_score  = max(0, min(1, pd_score));
+  lgd_score = max(0, min(1, lgd_score));
+  ead_pred  = max(0,       ead_pred);
+
+  expected_loss = pd_score * lgd_score * ead_pred;
+
+  /* Metadata for auditability */
+  run_id       = "&_run_id";
+  run_datetime = &_run_ts;          format run_datetime datetime20.;
+  source_table = "credit.scoring_base";
+  model_pd     = "credit.pd_model / credit.pd_store";
+  model_lgd    = "credit.lgd_store";
+  model_ead    = "credit.ead_store";
+run;
+
+/* Quick portfolio view */
+proc sql;
+  create table credit.scored_summary as
+  select count(*)                             as n_accounts,
+         sum(ead_pred)                        as total_ead         format=comma18.2,
+         sum(expected_loss)                   as total_el          format=comma18.2,
+         calculated total_el / calculated total_ead as el_rate     format=percent8.2,
+         min(run_datetime) as run_started     format=datetime20.,
+         max(run_datetime) as run_finished    format=datetime20.
+  from credit.scored_unified
+  where run_id = "&_run_id";
+quit;
+
+
+
